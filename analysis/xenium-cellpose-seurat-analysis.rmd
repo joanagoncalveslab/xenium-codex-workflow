@@ -1,0 +1,393 @@
+---
+title: "Xenium processing with Cellpose segmentation: quality control, normalization, clustering and cell typing"
+author: "Roy Lardenoije"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, cache=FALSE, message=FALSE, warning=FALSE}
+# Set options
+knitr::opts_chunk$set(echo = TRUE)
+options(stringsAsFactors = FALSE)
+set.seed(707)
+
+# Set paths (adapt to your own data)
+## Folder with one Xenium output folder per section, each re-segmented with Cellpose through
+## Xenium Ranger import-segmentation (folder names contain "cellpose")
+data.dir <- "/path/to/xenium/run"
+slide.dirs <- list.files(data.dir, pattern = "cellpose", recursive = FALSE)
+## Gene panel metadata as published by 10x Genomics (one row per gene, column "Genes")
+panel.meta.file <- "/path/to/Xenium_hBrain_v1_metadata.csv"
+## Reference for RCTD (this example uses a snRNA-seq reference with exon.csv (counts) and metadata.csv)
+ref.dir <- "/path/to/reference"
+## Output folder
+outdir <- "/path/to/output"
+
+# Project name and version, used in output file names
+pn <- "xenium-cellpose-seurat-"
+v <- "-v1"
+
+# Load packages required for analysis, installing missing CRAN packages
+cran <- c("knitr", "ggplot2", "Seurat", "gridExtra", "data.table")
+install.cran <- !unlist(lapply(cran, library, character.only = TRUE, logical.return = TRUE))
+if(sum(install.cran) > 0){
+  invisible(lapply(cran[install.cran], install.packages))
+}
+invisible(lapply(cran, require, character.only = TRUE, quietly = TRUE))
+rm(cran, install.cran)
+
+# Optional: glmGamPoi makes SCTransform much faster, but can change its results slightly.
+# SCTransform uses it automatically when it is installed. To install it:
+# if(!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+# BiocManager::install("glmGamPoi")
+
+# RCTD (spacexr) for cell type assignment
+if(!requireNamespace("spacexr", quietly = TRUE)){
+  devtools::install_github("dmcable/spacexr", build_vignettes = FALSE)
+}
+library(spacexr)
+
+# Set working directory
+if(!dir.exists(outdir)) dir.create(outdir, recursive = TRUE)
+knitr::opts_knit$set(root.dir = outdir)
+```
+
+### Version 1, last updated `r Sys.Date()`
+
+# Introduction
+
+This notebook processes the Xenium sections of the Xenium and CODEX integration workflow, after cell segmentation with Cellpose and Xenium Ranger `import-segmentation` (steps 1 and 2 of the workflow). It filters cells, normalizes and clusters all sections together, and assigns cell types with RCTD. The result is the transcriptomics side of the integration: the same cell outlines are used to quantify the CODEX image (step 5).
+
+It is based on the Seurat [Xenium vignette](https://satijalab.org/seurat/articles/seurat5_spatial_vignette_2#mouse-brain-10x-genomics-xenium-in-situ).
+
+# Loading data
+
+During loading, transcripts with a quality value (QV) below 20 are filtered out.
+
+```{r load-data, warning=FALSE, message=FALSE}
+# Load each section
+list_names <- gsub("-cellpose-segmentation", "", slide.dirs)
+xen <- lapply(slide.dirs, function(d){
+  LoadXenium(file.path(data.dir, d, "outs"), mols.qv.threshold = 20, segmentations = "cell")
+})
+names(xen) <- list_names
+
+# Load panel metadata
+panel.meta <- read.csv(panel.meta.file)
+```
+
+# Filtering
+
+The distribution of transcript and gene counts per cell before filtering.
+
+```{r unfilt-dist, warning=FALSE, message=FALSE}
+# Plot the number of genes (nFeature) and transcripts (nCount) per cell, on the same scale for
+# all sections
+plotCounts <- function(xen, caption){
+  feature_max <- max(sapply(xen, function(x) max(x$nFeature_Xenium)))
+  count_max <- max(sapply(xen, function(x) max(x$nCount_Xenium)))
+  no_x <- theme(legend.position = "none", axis.title.x = element_blank(),
+                axis.text.x = element_blank(), axis.ticks.x = element_blank())
+  for(i in names(xen)){
+    p1 <- VlnPlot(xen[[i]], features = "nFeature_Xenium", ncol = 1, pt.size = 0,
+                  y.max = feature_max) + no_x + ggtitle("Number of genes per cell")
+    p2 <- VlnPlot(xen[[i]], features = "nCount_Xenium", ncol = 1, pt.size = 0,
+                  y.max = count_max) + no_x + ggtitle("Number of transcripts per cell")
+    grid.arrange(p1, p2, ncol = 2, top = i,
+                 bottom = paste0(caption, length(Cells(xen[[i]]))))
+  }
+}
+plotCounts(xen, "Total number of cells: ")
+```
+
+For reliable cell-based analyses, cells with fewer than 10 transcripts or fewer than 3 genes are removed.
+
+```{r filter-data, warning=FALSE, message=TRUE}
+# Keep cells with >= 10 transcripts and >= 3 genes
+for(i in names(xen)){
+  removed <- sum(xen[[i]]$nCount_Xenium < 10 | xen[[i]]$nFeature_Xenium < 3)
+  message(paste0(i, ": cells removed with < 10 transcripts or < 3 genes: ", removed,
+                 " (", round(removed / ncol(xen[[i]]) * 100, 3), "%)"))
+  xen[[i]] <- subset(xen[[i]], subset = nCount_Xenium >= 10 & nFeature_Xenium >= 3)
+}
+
+plotCounts(xen, "Total number of cells (with >= 10 transcripts and >= 3 genes): ")
+```
+
+# Marker genes {.tabset}
+
+The marker genes below are from the [Xenium Human Brain Gene Expression panel](https://www.10xgenomics.com/datasets/xenium-human-brain-preview-data-1-standard) and its [metadata](https://cdn.10xgenomics.com/raw/upload/v1686678327/software-support/Xenium-panels/hBrain_panel_files/Xenium_hBrain_v1_metadata.csv). Change them to suit your panel and tissue.
+
+```{r marker-sets}
+markers <- list(
+  # L2/3 IT: TESPA1, L4 IT: RORB, L5 IT: HTR2A, L6 IT Car3: NTNG2, interneurons: PVALB, SST
+  Neuronal = c("TESPA1", "RORB", "HTR2A", "NTNG2", "PVALB", "SST"),
+  # astrocyte: AQP4, microglia: P2RY12, oligodendrocyte: MOBP
+  Glial = c("AQP4", "P2RY12", "MOBP"),
+  # endothelial: PECAM1, vascular leptomeningeal cells (VLMC): DCN
+  Vascular = c("PECAM1", "DCN")
+)
+marker.cols <- list(
+  Neuronal = c("#0000FF", "#FF0000", "#00FF00", "#FFCD37", "#FF00B6", "#FFFFFF"),
+  Glial = DiscretePalette(length(markers$Glial), palette = "glasbey"),
+  Vascular = c("#FF0000", "#00FF00")
+)
+```
+
+```{r plot-markers, warning=FALSE, fig.width=20, fig.height=10, results="asis"}
+for(m in names(markers)){
+  cat("\n\n## ", m, " markers\n\n")
+  for(i in names(xen)){
+    print(ImageDimPlot(xen[[i]], fov = "fov", molecules = markers[[m]], cols = "#4d4d4d",
+                       nmols = 20000, axes = TRUE, mols.alpha = 0.5, size = 0.3,
+                       mols.cols = marker.cols[[m]]) + ggtitle(i))
+  }
+}
+```
+
+# Normalization and clustering across sections
+
+All sections are normalized and clustered together, so the clusters are the same in every section. The processing is the Seurat default (`SCTransform`, PCA on 30 components, UMAP) with Leiden clustering.
+
+```{r norm-redux, warning=FALSE}
+# Normalization, dimension reduction and clustering
+normRedux <- function(obj){
+  obj <- SCTransform(obj, assay = "Xenium")
+  obj <- RunPCA(obj, npcs = 30, features = rownames(obj))
+  obj <- RunUMAP(obj, dims = 1:30)
+  obj <- FindNeighbors(obj, reduction = "pca", dims = 1:30)
+  obj <- FindClusters(obj, resolution = 0.2, algorithm = 4)
+  return(obj)
+}
+
+# Record the section of each cell
+for(i in names(xen)){
+  xen[[i]]$section <- i
+}
+
+# Merge the sections. Cell names are prefixed with the section name, so they stay unique and
+# can be matched to the CODEX quantification
+options(future.globals.maxSize = 1000 * 1024^2) # the merged object is larger than the default
+xen_merged <- merge(x = xen[[1]], y = xen[-1], add.cell.ids = names(xen))
+xen_merged <- JoinLayers(xen_merged, assay = "Xenium")
+stopifnot(!anyDuplicated(colnames(xen_merged)))
+
+xen_merged <- normRedux(xen_merged)
+```
+
+The merged results are copied back to the objects of the separate sections, so that clusters and cell types can be shown on each section's image.
+
+```{r split, warning=FALSE}
+# Copy normalized data, reductions, graphs and clusters of the merged object to each section
+xenSplit <- function(xen, xen_merged){
+  xen_split <- xen
+  for(i in names(xen)){
+    xen_split[[i]] <- RenameCells(xen_split[[i]], new.names = paste0(i, "_", Cells(xen_split[[i]])))
+    cells <- colnames(xen_split[[i]])
+    assay <- if("SCT" %in% Assays(xen_merged)) "SCT" else "Xenium"
+    if(assay == "SCT"){
+      xen_split[[i]][["SCT"]] <- subset(xen_merged[["SCT"]], cells = cells)
+    } else {
+      for(l in Layers(xen_merged, assay = "Xenium")){
+        xen_split[[i]] <- SetAssayData(xen_split[[i]], assay = "Xenium", layer = l,
+                                       new.data = GetAssayData(xen_merged, assay = "Xenium", layer = l)[, cells])
+      }
+    }
+    for(r in Reductions(xen_merged)){
+      xen_split[[i]][[r]] <- subset(xen_merged[[r]], cells = cells)
+    }
+    for(g in Graphs(xen_merged)){
+      xen_split[[i]][[g]] <- as.Graph(xen_merged[[g]][cells, cells])
+    }
+    Idents(xen_split[[i]]) <- droplevels(Idents(xen_merged)[cells])
+    xen_split[[i]]$merged_clusters <- Idents(xen_split[[i]])
+  }
+  return(xen_split)
+}
+xen_split <- xenSplit(xen, xen_merged)
+rm(xen)
+gc()
+```
+
+## Clusters
+
+```{r clusters-umap-merged, fig.width=12}
+# Color scheme shared by all cluster and cell type plots
+global.cols <- c("#5555FF", "#B00068", "#FF5500", "magenta", "#9A4D42", "yellow", "#FEAF16", "#3283FE", "green", "purple", "#1CFFCE", "#90AD1C", "#E4E1E3", "#2ED9FF", "#F8A19F", "#325A9B", "#005300", "#DEA0FD", "#F6222E", "#5A5156")
+
+DimPlot(xen_merged, cols = global.cols) + ggtitle("Clusters") |
+  # Colored by section, to check that sections mix
+  DimPlot(xen_merged, group.by = "section", cols = global.cols) + ggtitle("Sections")
+```
+
+The clusters on each section.
+
+```{r clusters-on-image-merged, fig.width=14, fig.height=7, warning=FALSE}
+set.seed(42)
+global.cols.rng <- sample(global.cols)
+for(i in names(xen_split)){
+  print(ImageDimPlot(xen_split[[i]], cols = global.cols.rng, size = 0.75) + ggtitle(i))
+}
+```
+
+# Cell type assignment
+
+Cell types are assigned with [RCTD](https://github.com/dmcable/spacexr) (Cable et al. 2022), as recommended in the Seurat vignette. For the brain tissue used in this example, the Allen Institute [human multiple cortical areas SMART-seq](https://portal.brain-map.org/atlases-and-data/rnaseq/human-multiple-cortical-areas-smart-seq) data was used as the reference, with its subclass labels.
+
+## Reference
+
+```{r rctd-reference, warning=FALSE, message=FALSE}
+# Read the reference; fread is much faster than read.csv for this large file
+brain.ref.counts <- fread(file.path(ref.dir, "exon.csv"), data.table = FALSE)
+rownames(brain.ref.counts) <- brain.ref.counts$V1
+brain.ref.counts$V1 <- NULL
+brain.ref.meta <- read.csv(file.path(ref.dir, "metadata.csv"))
+rownames(brain.ref.meta) <- brain.ref.meta$exp_component_name
+
+# Keep cells with a subclass label, in the order of the metadata
+brain.ref.meta <- brain.ref.meta[brain.ref.meta$subclass_label != "", ]
+brain.ref.counts <- brain.ref.counts[, rownames(brain.ref.meta)]
+
+# One panel gene has a newer name than in the reference (CEMIP2, previously TMEM2)
+rownames(brain.ref.counts)[rownames(brain.ref.counts) == "TMEM2"] <- "CEMIP2"
+missing <- setdiff(panel.meta$Genes, rownames(brain.ref.counts))
+if(length(missing) > 0) message("Panel genes not in the reference: ", paste(missing, collapse = ", "))
+
+# Cell types in the reference ("/" is not allowed in RCTD cell type names)
+ref.cluster <- as.factor(brain.ref.meta$subclass_label)
+names(ref.cluster) <- rownames(brain.ref.meta)
+levels(ref.cluster) <- gsub("/", "_", levels(ref.cluster))
+ref.nUMI <- colSums(brain.ref.counts)
+names(ref.nUMI) <- colnames(brain.ref.counts)
+message("Cell types in reference:")
+print(table(ref.cluster))
+
+reference <- Reference(brain.ref.counts, ref.cluster, ref.nUMI)
+rm(brain.ref.counts, brain.ref.meta, ref.cluster, ref.nUMI)
+gc()
+```
+
+## Run RCTD on all sections together
+
+The query for RCTD is a spatial object. To run all sections at once, their coordinates are placed side by side in a grid, so that they do not overlap. Settings are relaxed to reflect the small gene panel of Xenium.
+
+```{r merged-query, warning=FALSE}
+# Raw counts of all sections
+counts_merged <- GetAssayData(xen_merged, assay = "Xenium", layer = "counts")
+
+# Cell centroids of each section, shifted to its own place in a grid
+coords <- lapply(xen_split, function(x) GetTissueCoordinates(x[["fov"]], which = "centroids"))
+coords <- Map(function(xy, i) { xy$cell <- paste0(i, "_", xy$cell); xy }, coords, names(coords))
+step_x <- 2 * max(sapply(coords, function(xy) max(xy$x)))
+step_y <- 2 * max(sapply(coords, function(xy) max(xy$y)))
+ncol_grid <- ceiling(sqrt(length(coords)))
+for(k in seq_along(coords)){
+  coords[[k]]$x <- coords[[k]]$x + ((k - 1) %% ncol_grid) * step_x
+  coords[[k]]$y <- coords[[k]]$y + ((k - 1) %/% ncol_grid) * step_y
+  coords[[k]]$section <- names(coords)[k]
+}
+coords_merged <- do.call(rbind, coords)
+
+# Check that the sections do not overlap
+ggplot(coords_merged, aes(x = x, y = y, col = section)) + geom_point(size = 0.1) +
+  ggtitle("Section coordinates for RCTD")
+
+rownames(coords_merged) <- coords_merged$cell
+coords_merged <- coords_merged[colnames(counts_merged), c("x", "y")]
+query_merged <- SpatialRNA(coords_merged, counts_merged, colSums(counts_merged))
+rm(coords, coords_merged, counts_merged)
+gc()
+```
+
+```{r run-merged-rctd, warning=FALSE}
+rctd_merged <- create.RCTD(query_merged, reference,
+                           max_cores = parallel::detectCores() - 1,
+                           UMI_min = 5,            # lowered for the small Xenium gene panel
+                           UMI_min_sigma = 50,     # lowered for the small Xenium gene panel
+                           CELL_MIN_INSTANCE = 10) # lowered to keep rare cell types, which makes their predictions less reliable
+rctd_merged <- run.RCTD(rctd_merged, doublet_mode = "doublet")
+```
+
+```{r add-cell-annotations, warning=FALSE}
+# Predicted cell type: the first type of RCTD's doublet mode
+getPredCT <- function(rctd){
+  annotations.df <- rctd@results$results_df
+  annotations <- annotations.df$first_type
+  names(annotations) <- rownames(annotations.df)
+  return(annotations)
+}
+
+# Cells without a prediction become "Unknown", as the last level (missing values break the
+# cell outlines in the image plots)
+naUnknown <- function(pred.cell){
+  cell.names <- names(pred.cell)
+  cell.levels <- levels(droplevels(pred.cell))
+  pred.cell <- as.character(pred.cell)
+  pred.cell[is.na(pred.cell)] <- "Unknown"
+  names(pred.cell) <- cell.names
+  factor(pred.cell, levels = c(cell.levels, "Unknown"))
+}
+
+pred_cell <- getPredCT(rctd_merged)
+addCT <- function(obj){
+  ct <- naUnknown(pred_cell[colnames(obj)])
+  names(ct) <- colnames(obj)
+  levels(ct) <- gsub("_", "/", levels(ct)) # restore the reference's names
+  obj$predicted_celltype <- ct
+  obj
+}
+xen_merged <- addCT(xen_merged)
+xen_split <- lapply(xen_split, addCT)
+
+message("Cells per predicted cell type:")
+print(table(xen_merged$predicted_celltype))
+```
+
+## Cell types {.tabset}
+
+### All cells
+
+```{r plot-celltypes-merged-all, warning=FALSE, fig.width=20, fig.height=10}
+# One color per cell type, gray for "Unknown" (the last level)
+cell.cols <- global.cols[c(1:(nlevels(xen_merged$predicted_celltype) - 1), length(global.cols))]
+names(cell.cols) <- levels(xen_merged$predicted_celltype)
+legend <- guides(color = guide_legend(title = "Cell type", override.aes = list(size = 3)))
+umap_labels <- list(ylab("UMAP 2"), xlab("UMAP 1"))
+
+DimPlot(xen_merged, group.by = "predicted_celltype", cols = cell.cols) + umap_labels + legend +
+  ggtitle("Cell types", subtitle = "all sections")
+
+for(i in names(xen_split)){
+  print(ImageDimPlot(xen_split[[i]], group.by = "predicted_celltype", size = 1, cols = cell.cols,
+                     dark.background = TRUE, fov = "fov", border.size = 0.1,
+                     border.color = "black", combine = TRUE) + ggtitle(i))
+}
+```
+
+### Unknown cells excluded
+
+```{r plot-celltypes-merged-nu, warning=FALSE, fig.width=20, fig.height=10}
+known_cells <- colnames(xen_merged)[xen_merged$predicted_celltype != "Unknown"]
+
+DimPlot(xen_merged, group.by = "predicted_celltype", cols = cell.cols, cells = known_cells) +
+  umap_labels + legend + ggtitle("Cell types", subtitle = "all sections, unknown cells excluded")
+```
+
+# Save results
+
+The merged and per-section objects, with clusters and cell types, and the RCTD results. Cell names are `<section>_<cell_id>`, where `cell_id` is the Xenium cell ID, the key to the CODEX quantification.
+
+```{r save-results}
+save(xen_merged, xen_split, file = paste0(pn, "final-objects", v, ".RData"))
+save(rctd_merged, file = paste0(pn, "rctd-results", v, ".RData"))
+```
+
+# Session info
+
+```{r session-info, message=TRUE, warning=FALSE}
+devtools::session_info()
+```
